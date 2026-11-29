@@ -233,9 +233,13 @@ struct KMCParams
     double d0 = 1000.0;
     double e0 = -0.28;
     double e1 = -0.50;
-    double carbon_energy = -0.6; // eV — graphite anode bond energy (single
-    // species, matches Python KMCParams.carbon_energy exactly). Baked into
-    // energy_lookup_ like any other pair, not looked up separately.
+    double carbon_energy = -0.35; // eV — graphite bond. Softer than -0.6 so a
+    // surface cluster can compete with a gallery; still deeper than one
+    // Li-Li bond (e0). Matches Python KMCParams.carbon_energy.
+    // Activation energy (eV) for entering or leaving a gallery (a site
+    // with two or more carbon neighbours), measured from the higher well.
+    // 0 would keep the historical symmetric saddle. Matches Python.
+    double intercalation_barrier = 0.30;
     int intercalation_capacity = -1; // Stage 5: per gap-column Li capacity; -1 = derive from neighbouring carbon height (row count), >=0 overrides
     double nu_f = 5e9;  // matches Python KMCParams default
     double nu_d = 5e9;  // matches Python KMCParams default
@@ -376,6 +380,8 @@ KMCParams load_config(const std::string &path, KMCParams p = {})
             p.save_snapshots = (toInt(val, 1) != 0);
         else if (key == "save_npy")
             p.save_npy = (toInt(val, 1) != 0);
+        else if (key == "intercalation_barrier")
+            p.intercalation_barrier = toDouble(val, p.intercalation_barrier);
         else if (key == "intercalation_capacity")
             p.intercalation_capacity = toInt(val, p.intercalation_capacity);
 
@@ -565,6 +571,7 @@ public:
         require_finite(p.e0, "e0");
         require_finite(p.e1, "e1");
         require_finite(p.carbon_energy, "carbon_energy");
+        require_nonnegative(p.intercalation_barrier, "intercalation_barrier");
 
         if (p.max_steps < 0)
             throw std::invalid_argument("max_steps must be >= 0.");
@@ -993,6 +1000,19 @@ private:
     // -----------------------------------------------------------------------
     // Energetics
     // -----------------------------------------------------------------------
+    bool in_gallery(int x, int y) const
+    {
+        int n_carbon = 0;
+        for_each_neighbour(x, y, [&](int nx, int ny)
+        {
+            if (at(nx, ny) == CARBON)
+                n_carbon++;
+        });
+        // Two or more carbon neighbours: sandwiched between sheets.
+        // One carbon neighbour is the outer face of a stack.
+        return n_carbon >= 2;
+    }
+
     double calc_local_energy(int x, int y, int8_t atom_type) const
     {
         double e = 0.0;
@@ -1076,11 +1096,14 @@ private:
         return bonded ? DEPOSITED : FREE;
     }
 
-    // Rate formulas below mirror LKMC_v5_gui_fast.py's Numba kernel
-    // (_nb_get_event_rate) exactly -- the Python file is the source of
-    // truth for simulation physics. No custom barriers, no exposure
-    // fraction, no SEI growth suppression, no de-passivation: none of
-    // that exists in the Python kernel.
+    // Ordinary hops, including adsorption on the outside of a carbon stack,
+    // use the symmetric saddle nu * exp(-dE / 2kT). Gallery hops (entering
+    // or leaving a site with two or more carbon neighbours) use a fixed
+    // activation energy measured from the higher well, so the deep gallery
+    // does not pull lithium in faster than the attempt frequency:
+    //   nu * exp(-(max(dE, 0) + intercalation_barrier) / kT)
+    // Same saddle both ways, so the ratio of the two rates is exp(-dE / kT).
+    // A zero barrier leaves every hop on the historical formula.
     double get_event_rate(const Event &ev) const
     {
         if (ev.is_drop)
@@ -1137,6 +1160,12 @@ private:
             return 0.0;
 
         double dE = e_final - e_init;
+        if (p_.intercalation_barrier > 0.0 &&
+            in_gallery(x0, y0) != in_gallery(x1, y1))
+        {
+            double barrier = dE > 0.0 ? dE : 0.0;
+            return nu * exp(-(barrier + p_.intercalation_barrier) / (p_.kB * p_.T));
+        }
         return nu * exp(-dE / (2.0 * p_.kB * p_.T));
     }
 
@@ -1476,6 +1505,8 @@ public:
         updated.e0 = e0;
         updated.e1 = e1;
         updated.carbon_energy = carbon_energy;
+        // intercalation_barrier intentionally preserved across live updates
+        // until the website exposes a control for it.
         p_ = validate_parameters(updated);
 
         // energy_lookup_ entries that depend on p_.e0 / p_.e1 / p_.carbon_energy
@@ -2220,6 +2251,7 @@ extern "C"
         wasm_params.nu_d = nu_d;
         wasm_params.nu_p = nu_p;
         wasm_params.carbon_energy = carbon_energy;
+        // intercalation_barrier keeps the KMCParams default (0.30 eV).
         wasm_params.set_rng_seed(seed);
     }
 

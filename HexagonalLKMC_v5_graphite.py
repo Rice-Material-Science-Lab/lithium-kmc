@@ -324,6 +324,38 @@ def _nb_desired_mobile_state(
 # Event rate computation
 # ---------------------------------------------------------------------------
 
+
+
+@njit(cache=True)
+def _nb_carbon_neighbors(
+    lattice: np.ndarray,
+    x: int, y: int,
+    Ny: int, Nx: int,
+    periodic_x: bool,
+) -> int:
+    """How many CARBON neighbours (x, y) has. Occupancy of (x, y) does not matter."""
+    n = 0
+    if y % 2 == 0:
+        DX = (1, -1, 0, 0, -1, -1)
+        DY = (0,  0, 1, -1, 1, -1)
+    else:
+        DX = (1, -1, 0, 0, 1, 1)
+        DY = (0,  0, 1, -1, 1, -1)
+    for k in range(6):
+        xx = x + DX[k]
+        yy = y + DY[k]
+        if periodic_x:
+            xx = xx % Nx
+        else:
+            if xx < 0 or xx >= Nx:
+                continue
+        if yy < 0 or yy >= Ny:
+            continue
+        if lattice[yy, xx] == CARBON:
+            n += 1
+    return n
+
+
 @njit(cache=True)
 def _nb_get_event_rate(
     lattice: np.ndarray,
@@ -334,6 +366,7 @@ def _nb_get_event_rate(
     energy_lookup: np.ndarray,
     d0: float, nu_f: float, nu_d: float, nu_p: float,
     kB: float, T: float,
+    intercalation_barrier: float,
 ) -> float:
     if kind == 0:          # drop
         if lattice[dst_y_raw, dst_x_raw] == EMPTY:
@@ -377,6 +410,28 @@ def _nb_get_event_rate(
     lattice[src_y, src_x] = atom_type  # restore
 
     dE = e_final - e_init
+    # Ordinary hops keep the symmetric saddle, nu * exp(-dE / 2kT).
+    # That includes adsorption onto the outside of a carbon stack (one
+    # carbon neighbour): downhill adsorption stays fast, so lithium sticks
+    # to the surface and further drops are not starved.
+    # A gallery site is sandwiched between sheets (two or more carbon
+    # neighbours). Hops that enter or leave a gallery use a fixed
+    # activation energy measured from the higher well:
+    #   nu * exp(-(max(dE, 0) + intercalation_barrier) / kT)
+    # The symmetric form would make that downhill step faster than the
+    # attempt frequency, so lithium would fall in on first contact. The
+    # fixed barrier is the same saddle both ways, so the rate ratio stays
+    # exp(-dE / kT). A zero barrier leaves every hop on the historical formula.
+    if intercalation_barrier > 0.0:
+        src_gallery = _nb_carbon_neighbors(
+            lattice, src_x, src_y, Ny, Nx, periodic_x
+        ) >= 2
+        dst_gallery = _nb_carbon_neighbors(
+            lattice, dst_x, dst_y, Ny, Nx, periodic_x
+        ) >= 2
+        if src_gallery != dst_gallery:
+            barrier = dE if dE > 0.0 else 0.0
+            return nu * math.exp(-(barrier + intercalation_barrier) / (kB * T))
     return nu * math.exp(-dE / (2.0 * kB * T))
 
 
@@ -398,6 +453,7 @@ def _nb_update_rate_at_idx(
     energy_lookup: np.ndarray,
     d0: float, nu_f: float, nu_d: float, nu_p: float,
     kB: float, T: float,
+    intercalation_barrier: float,
 ) -> None:
     new_rate = _nb_get_event_rate(
         lattice,
@@ -406,6 +462,7 @@ def _nb_update_rate_at_idx(
         ev_dst_x[idx], ev_dst_y[idx],
         Nx, Ny, periodic_x,
         energy_lookup, d0, nu_f, nu_d, nu_p, kB, T,
+        intercalation_barrier,
     )
     delta = new_rate - event_rates[idx]
     if abs(delta) > 1.0e-18:
@@ -430,6 +487,7 @@ def _nb_refresh_local_rates(
     energy_lookup: np.ndarray,
     d0: float, nu_f: float, nu_d: float, nu_p: float,
     kB: float, T: float,
+    intercalation_barrier: float,
     num_drop_events: int, num_hop_events: int, max_events: int,
     visited: np.ndarray,           # bool[Ny, Nx] — reset inside
 ) -> None:
@@ -462,6 +520,7 @@ def _nb_refresh_local_rates(
                         ev_kind, ev_src_x, ev_src_y, ev_dst_x, ev_dst_y,
                         max_events, Nx, Ny, periodic_x,
                         energy_lookup, d0, nu_f, nu_d, nu_p, kB, T,
+                        intercalation_barrier,
                     )
 
                 # Hop events (6 hex directions)
@@ -473,6 +532,7 @@ def _nb_refresh_local_rates(
                         ev_kind, ev_src_x, ev_src_y, ev_dst_x, ev_dst_y,
                         max_events, Nx, Ny, periodic_x,
                         energy_lookup, d0, nu_f, nu_d, nu_p, kB, T,
+                        intercalation_barrier,
                     )
 
                 # Passivation event
@@ -483,6 +543,7 @@ def _nb_refresh_local_rates(
                     ev_kind, ev_src_x, ev_src_y, ev_dst_x, ev_dst_y,
                     max_events, Nx, Ny, periodic_x,
                     energy_lookup, d0, nu_f, nu_d, nu_p, kB, T,
+                    intercalation_barrier,
                 )
 
 
@@ -619,6 +680,7 @@ def _nb_run_n_steps(
     energy_lookup: np.ndarray,
     d0: float, nu_f: float, nu_d: float, nu_p: float,
     kB: float, T: float,
+    intercalation_barrier: float,
     max_events: int, num_drop_events: int, num_hop_events: int,
     # Step / time limits
     n_steps_req: int,
@@ -733,6 +795,7 @@ def _nb_run_n_steps(
             all_x, all_y, n_all,
             Nx, Ny, periodic_x,
             energy_lookup, d0, nu_f, nu_d, nu_p, kB, T,
+            intercalation_barrier,
             num_drop_events, num_hop_events, max_events,
             visited,
         )
@@ -796,7 +859,11 @@ class KMCParams:
     plot_counts_vs_time: bool = True         # v3 change: False=plot counts vs step, True=plot counts vs sim time
     stop_fill_fraction: Optional[float] = None
     stop_fill_total_sites: Optional[int] = None
-    carbon_energy: float = -0.6       # eV, graphite anode bond energy (single species)
+    carbon_energy: float = -0.35      # eV, graphite bond. Softer than -0.6 so a surface cluster can compete with a gallery; still deeper than one Li-Li bond (e0).
+    # Activation energy (eV) for entering or leaving a gallery
+    # (a site with two or more carbon neighbours), measured from the
+    # higher well. Adsorption on the outside of a stack is unchanged.
+    intercalation_barrier: float = 0.30
     intercalation_capacity: Optional[int] = None  # Stage 5: per gap-column Li capacity; None = derive from neighbouring carbon height (row count)
     mem_snapshot_every: int = 10_000  # steps between in-memory scrub snapshots
     max_mem_snapshots: int = 300
@@ -866,6 +933,7 @@ class ElectrodepositionKMC:
         # 0 is valid (no passivation / no barrier). Cap runaway rates.
         if self.p.nu_p > NU_P_MAX:
             self.p.nu_p = NU_P_MAX
+        if self.p.intercalation_barrier < 0: raise ValueError("intercalation_barrier must be >= 0.")
 
         # ── lattice ───────────────────────────────────────────────────────
         self.lattice = np.zeros((self.p.Ny, self.p.Nx), dtype=np.int8)
@@ -1169,7 +1237,23 @@ class ElectrodepositionKMC:
         final_type = self.desired_mobile_state_at_site(x1, y1)
         e_final = self.calc_local_energy(x1, y1, final_type)
         self.lattice[y0, x0] = atom_type
-        return nu * math.exp(-(e_final - e_init) / (2.0 * self.p.kB * self.p.T))
+        dE = e_final - e_init
+        if self.p.intercalation_barrier > 0.0:
+            src_gallery = self.carbon_neighbor_count(x0, y0) >= 2
+            dst_gallery = self.carbon_neighbor_count(x1, y1) >= 2
+            if src_gallery != dst_gallery:
+                barrier = dE if dE > 0.0 else 0.0
+                return nu * math.exp(
+                    -(barrier + self.p.intercalation_barrier) / (self.p.kB * self.p.T)
+                )
+        return nu * math.exp(-dE / (2.0 * self.p.kB * self.p.T))
+
+    def carbon_neighbor_count(self, x: int, y: int) -> int:
+        n = 0
+        for nx, ny in self.valid_neighbor_coords(x, y):
+            if int(self.lattice[ny, nx]) == CARBON:
+                n += 1
+        return n
 
     def update_rate_at_index(self, idx: int) -> None:
         kind, src, dst = self.idx_to_data[idx]
@@ -1392,7 +1476,7 @@ class ElectrodepositionKMC:
     def update_params(self, **kwargs) -> None:
         """Live-update tunable parameters without reconstructing the sim.
         Only rate/energy fields are accepted; Nx/Ny cannot change here."""
-        live_tunable = {"T", "d0", "e0", "e1", "nu_f", "nu_d", "nu_p", "carbon_energy", "intercalation_capacity"}
+        live_tunable = {"T", "d0", "e0", "e1", "nu_f", "nu_d", "nu_p", "carbon_energy", "intercalation_barrier", "intercalation_capacity"}
         changed = False
         for key, value in kwargs.items():
             if key not in live_tunable:
@@ -1577,6 +1661,7 @@ class ElectrodepositionKMC:
             self.energy_lookup,
             self.p.d0, self.p.nu_f, self.p.nu_d, self.p.nu_p,
             self.p.kB, self.p.T,
+            self.p.intercalation_barrier,
             self.max_events, self.num_drop_events, self.num_hop_events,
             steps_to_run,
             self.p.max_steps, self.p.max_time, self.p.log_every,
