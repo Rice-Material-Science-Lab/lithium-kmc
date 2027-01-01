@@ -583,6 +583,8 @@ public:
             throw std::invalid_argument("log_every must be >= 1.");
         if (p.snapshot_every <= 0)
             throw std::invalid_argument("snapshot_every must be >= 1.");
+        if (p.intercalation_capacity < -1)
+            throw std::invalid_argument("intercalation_capacity must be >= 0, or -1 to derive.");
 
         require_finite(p.stop_fill_fraction, "stop_fill_fraction");
         if (p.stop_fill_fraction > 1.0)
