@@ -793,9 +793,10 @@ public:
         write(&time_, sizeof(time_));
         write(&capacity, sizeof(capacity));
         write(lattice_.data(), lattice_.size());
+        ColumnLayout layout = column_layout(); // once, not once per column
         for (int x = 0; x < p_.Nx; ++x)
         {
-            int32_t cap = column_capacity(x);
+            int32_t cap = layout.capacity[x];
             write(&cap, sizeof(cap));
         }
         return out.str();
@@ -1613,61 +1614,73 @@ public:
     // and rates. Counters are derived from the lattice on demand.
     // P_N = total plating atoms in gap columns (excess over capacity).
     // ------------------------------------------------------------------
-    std::vector<int> carbon_columns() const
+    // Column layout derived from the lattice in ONE pass (O(Nx*Ny)).
+    // Previously every column_capacity() call rescanned the whole lattice
+    // twice (gap_columns + carbon_columns) and the JSON builder called it up
+    // to four times per gap column, i.e. O(gaps * Nx * Ny) per frame
+    // (~1.5 s at 400x200). Results are identical; only the cost changed.
+    struct ColumnLayout
     {
-        std::vector<int> cols;
+        std::vector<char> is_carbon_col; // x has CARBON at some y >= 1
+        std::vector<int> gaps;           // ascending
+        std::vector<int> capacity;       // per x; 0 for non-gap columns
+    };
+
+    ColumnLayout column_layout() const
+    {
+        ColumnLayout L;
+        L.is_carbon_col.assign(p_.Nx, 0);
+        L.capacity.assign(p_.Nx, 0);
         for (int y = 1; y < p_.Ny; ++y)
             for (int x = 0; x < p_.Nx; ++x)
                 if (at(x, y) == CARBON)
-                    cols.push_back(x);
-        std::sort(cols.begin(), cols.end());
-        cols.erase(std::unique(cols.begin(), cols.end()), cols.end());
+                    L.is_carbon_col[x] = 1;
+
+        for (int x = 0; x < p_.Nx; ++x)
+        {
+            if (L.is_carbon_col[x])
+                continue;
+            int left = p_.periodic_x ? ((x - 1 + p_.Nx) % p_.Nx) : x - 1;
+            int right = p_.periodic_x ? ((x + 1) % p_.Nx) : x + 1;
+            bool left_c = left >= 0 && left < p_.Nx && L.is_carbon_col[left];
+            bool right_c = right >= 0 && right < p_.Nx && L.is_carbon_col[right];
+            if (!left_c && !right_c)
+                continue;
+            L.gaps.push_back(x);
+            if (p_.intercalation_capacity >= 0)
+            {
+                L.capacity[x] = p_.intercalation_capacity;
+                continue;
+            }
+            int rows = 0;
+            for (int y = 1; y < p_.Ny; ++y)
+                if ((left_c && at(left, y) == CARBON) || (right_c && at(right, y) == CARBON))
+                    ++rows;
+            L.capacity[x] = rows;
+        }
+        return L;
+    }
+
+    std::vector<int> carbon_columns() const
+    {
+        ColumnLayout L = column_layout();
+        std::vector<int> cols;
+        for (int x = 0; x < p_.Nx; ++x)
+            if (L.is_carbon_col[x])
+                cols.push_back(x);
         return cols;
     }
 
     std::vector<int> gap_columns() const
     {
-        std::vector<int> carbon = carbon_columns();
-        std::vector<int> gaps;
-        for (int x = 0; x < p_.Nx; ++x)
-        {
-            if (std::find(carbon.begin(), carbon.end(), x) != carbon.end())
-                continue;
-            int left = p_.periodic_x ? ((x - 1 + p_.Nx) % p_.Nx) : x - 1;
-            int right = p_.periodic_x ? ((x + 1) % p_.Nx) : x + 1;
-            bool near = false;
-            if (left >= 0 && left < p_.Nx && std::find(carbon.begin(), carbon.end(), left) != carbon.end())
-                near = true;
-            if (right >= 0 && right < p_.Nx && std::find(carbon.begin(), carbon.end(), right) != carbon.end())
-                near = true;
-            if (near)
-                gaps.push_back(x);
-        }
-        return gaps;
+        return column_layout().gaps;
     }
 
     int column_capacity(int x) const
     {
-        std::vector<int> gaps = gap_columns();
-        if (std::find(gaps.begin(), gaps.end(), x) == gaps.end())
+        if (x < 0 || x >= p_.Nx)
             return 0;
-        if (p_.intercalation_capacity >= 0)
-            return p_.intercalation_capacity;
-        std::vector<int> carbon = carbon_columns();
-        int left = p_.periodic_x ? ((x - 1 + p_.Nx) % p_.Nx) : x - 1;
-        int right = p_.periodic_x ? ((x + 1) % p_.Nx) : x + 1;
-        int rows = 0;
-        for (int y = 1; y < p_.Ny; ++y)
-        {
-            bool has = false;
-            if (left >= 0 && left < p_.Nx && std::find(carbon.begin(), carbon.end(), left) != carbon.end() && at(left, y) == CARBON)
-                has = true;
-            if (right >= 0 && right < p_.Nx && std::find(carbon.begin(), carbon.end(), right) != carbon.end() && at(right, y) == CARBON)
-                has = true;
-            if (has)
-                ++rows;
-        }
-        return rows;
+        return column_layout().capacity[x];
     }
 
     int column_atom_count(int x) const
@@ -1684,64 +1697,57 @@ public:
 
     int plating_count() const
     {
+        ColumnLayout L = column_layout();
         int total = 0;
-        for (int x : gap_columns())
-            total += std::max(0, column_atom_count(x) - column_capacity(x));
+        for (int x : L.gaps)
+            total += std::max(0, column_atom_count(x) - L.capacity[x]);
         return total;
     }
 
     std::string intercalation_stats_json() const
     {
-        std::vector<int> gaps = gap_columns();
-        std::ostringstream json;
-        json << "{\"gap_columns\":[";
+        ColumnLayout L = column_layout();
+        const std::vector<int> &gaps = L.gaps;
+        std::vector<int> caps(gaps.size()), counts(gaps.size());
         for (size_t i = 0; i < gaps.size(); ++i)
         {
-            if (i) json << ",";
-            json << gaps[i];
+            caps[i] = L.capacity[gaps[i]];
+            counts[i] = column_atom_count(gaps[i]);
         }
-        json << "],\"capacities\":[";
+        auto list = [&](std::ostringstream &json, auto value) {
+            for (size_t i = 0; i < gaps.size(); ++i)
+            {
+                if (i) json << ",";
+                json << value(i);
+            }
+        };
         int intercalated_total = 0, plating_total = 0;
         for (size_t i = 0; i < gaps.size(); ++i)
         {
-            if (i) json << ",";
-            json << column_capacity(gaps[i]);
+            intercalated_total += std::min(counts[i], caps[i]);
+            plating_total += std::max(0, counts[i] - caps[i]);
         }
+        std::ostringstream json;
+        json << "{\"gap_columns\":[";
+        list(json, [&](size_t i) { return gaps[i]; });
+        json << "],\"capacities\":[";
+        list(json, [&](size_t i) { return caps[i]; });
         json << "],\"counts\":[";
-        for (size_t i = 0; i < gaps.size(); ++i)
-        {
-            if (i) json << ",";
-            json << column_atom_count(gaps[i]);
-        }
+        list(json, [&](size_t i) { return counts[i]; });
         json << "],\"intercalated\":[";
-        for (size_t i = 0; i < gaps.size(); ++i)
-        {
-            int cap = column_capacity(gaps[i]);
-            int n = column_atom_count(gaps[i]);
-            intercalated_total += std::min(n, cap);
-            if (i) json << ",";
-            json << std::min(n, cap);
-        }
+        list(json, [&](size_t i) { return std::min(counts[i], caps[i]); });
         json << "],\"plating\":[";
-        for (size_t i = 0; i < gaps.size(); ++i)
-        {
-            int cap = column_capacity(gaps[i]);
-            int n = column_atom_count(gaps[i]);
-            plating_total += std::max(0, n - cap);
-            if (i) json << ",";
-            json << std::max(0, n - cap);
-        }
+        list(json, [&](size_t i) { return std::max(0, counts[i] - caps[i]); });
         json << "],\"intercalated_total\":" << intercalated_total
              << ",\"plating_total\":" << plating_total
              << ",\"saturated_columns\":[";
         bool first = true;
-        for (int x : gaps)
+        for (size_t i = 0; i < gaps.size(); ++i)
         {
-            int cap = column_capacity(x);
-            if (cap > 0 && column_atom_count(x) >= cap)
+            if (caps[i] > 0 && counts[i] >= caps[i])
             {
                 if (!first) json << ",";
-                json << x;
+                json << gaps[i];
                 first = false;
             }
         }
