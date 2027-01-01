@@ -1,4 +1,4 @@
-// Native harness. args: carbon_h periodic steps [capacity seed Nx Ny xoff]. g++ -DSRC='"path"' ; prints step/time/lattice and (if STAGE5) intercalation json + restore checks
+// Native harness. args: carbon_h periodic steps [capacity seed Nx Ny xoff barrier]. g++ -DSRC='"path"' ; prints step/time/lattice and (if STAGE5) intercalation json + restore checks
 #define main lkmc_main
 #include SRC
 #undef main
@@ -8,10 +8,12 @@ int main(int argc, char **argv) {
     int cap = argc > 4 ? atoi(argv[4]) : -1;
     int seed = argc > 5 ? atoi(argv[5]) : 1234;            // optional: seed, Nx, Ny (defaults 1234, 20, 16)
     int NX = argc > 6 ? atoi(argv[6]) : 20, NY = argc > 7 ? atoi(argv[7]) : 16;
-    int xoff = argc > 8 ? atoi(argv[8]) : 0;  // optional: >0 places carbon columns at xoff, xoff+2, ... (< Nx) instead of add_graphite_lattice
+    int xoff = argc > 8 ? atoi(argv[8]) : 0;
+    double barrier = argc > 9 ? atof(argv[9]) : -1.0;  // optional: intercalation_barrier (eV); <0 keeps the default  // optional: >0 places carbon columns at xoff, xoff+2, ... (< Nx) instead of add_graphite_lattice
     KMCParams p; p.Nx = NX; p.Ny = NY; p.max_steps = 1 << 30; p.max_time = 1e9;
     p.periodic_x = periodic; p.set_rng_seed(seed); p.save_snapshots = false; p.save_npy = false;
     p.output_dir = std::string(getenv("OUTDIR"));
+    if (barrier >= 0) p.intercalation_barrier = barrier;
 #ifdef STAGE5
     p.intercalation_capacity = cap;
 #endif
