@@ -6,6 +6,15 @@ on:
       - '**'
   workflow_dispatch:
 
+# GITHUB_TOKEN only needs to read this repo; writes to the website use UPDATE_WASM_PAT.
+permissions:
+  contents: read
+
+# Serialize publishes from main so two quick merges can't race each other's push.
+concurrency:
+  group: wasm-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build-and-push:
     runs-on: ubuntu-latest
@@ -16,15 +25,28 @@ jobs:
       - name: Checkout Source Repo
         uses: actions/checkout@v4
 
+      - name: Check build config (header == build script, exports == KEEPALIVE)
+        run: |
+          python3 -m unittest scripts/test_check_wasm_build_config.py
+          python3 scripts/check_wasm_build_config.py
+
       - name: Setup Emscripten
         uses: mymindstorm/setup-emsdk@v14
         with:
           version: ${{ env.EMSDK_VERSION }}
 
       - name: Compile C++ to WASM
+        run: bash scripts/build-wasm.sh
+
+      - name: Reproducibility check (second build must be byte-identical)
         run: |
-          mkdir -p public
-          em++ lkmc-wasm.cpp -o public/lkmc-wasm.js -O3 -std=c++17 -fexceptions -sINITIAL_MEMORY=268435456 -sALLOW_MEMORY_GROWTH=1 -sEXPORT_ES6=1 -sMODULARIZE=1 -sEXPORTED_FUNCTIONS="['_set_params','_update_simulation_params','_init_simulation','_mark_carbon','_unmark_carbon','_finalize_carbon_placement','_add_graphite_lattice','_run_steps','_get_lattice_data','_get_width','_get_stats_json','_get_stats_json_len','_get_intercalation_json','_get_intercalation_json_len','_get_height','_get_lattice','_get_lattice_size','_get_fill','_get_passivated','_get_step','_get_time','_get_wall_time','_play','_pause','_stop','_step_once','_playback_tick','_set_batch_size','_set_stats_interval','_get_stats_interval','_get_playback_state','_get_terminated','_get_cell_coordination','_get_snapshot_count','_get_snapshot_step','_get_snapshot_lattice','_save_state','_get_save_state_len','_load_state','_peek_state_dimensions','_run_batch_begin','_run_batch_single','_run_batch_end','_run_batch','_get_batch_json','_cleanup_simulation','_force_update_frontend','_malloc','_free']" -sEXPORTED_RUNTIME_METHODS="['ccall','cwrap','HEAP8','HEAPU8','HEAP32','HEAPF64','wasmMemory']" -sALLOW_TABLE_GROWTH=1
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/first"
+          cp public/lkmc-wasm.js public/lkmc-wasm.wasm "$RUNNER_TEMP/first/"
+          bash scripts/build-wasm.sh
+          cmp "$RUNNER_TEMP/first/lkmc-wasm.js" public/lkmc-wasm.js
+          cmp "$RUNNER_TEMP/first/lkmc-wasm.wasm" public/lkmc-wasm.wasm
+          echo "Two builds are byte-identical."
 
       # Provenance record for the website: which lithium-kmc commit built the
       # served files. lithium-website's next.config.ts reads
@@ -50,13 +72,32 @@ jobs:
           print(json.dumps(record, indent=2))
           PY
 
+      - name: Upload build
+        uses: actions/upload-artifact@v4
+        with:
+          name: lkmc-wasm-${{ github.sha }}
+          path: |
+            public/lkmc-wasm.js
+            public/lkmc-wasm.wasm
+            public/lkmc-wasm.build.json
+
       - name: Push Build Artifacts to Destination Repo
         if: github.ref == 'refs/heads/main'
         env:
           DEST_PAT: ${{ secrets.UPDATE_WASM_PAT }}
         run: |
+          set -euo pipefail
+
+          if [ -z "${DEST_PAT}" ]; then
+            echo "::error title=UPDATE_WASM_PAT missing::The UPDATE_WASM_PAT secret is empty or not available to this run. A repo admin must re-add it under Settings > Secrets and variables > Actions."
+            exit 1
+          fi
+
           # Clone the repo into a temp folder
-          git clone https://x-access-token:${DEST_PAT}@github.com/Rice-Material-Science-Lab/lithium-website.git dest-repo
+          if ! git clone "https://x-access-token:${DEST_PAT}@github.com/Rice-Material-Science-Lab/lithium-website.git" dest-repo; then
+            echo "::error title=Website clone failed::Could not clone lithium-website with UPDATE_WASM_PAT. Most likely the token has expired, been revoked, or lost access to the repo (or org SSO/approval is pending)."
+            exit 1
+          fi
 
           # Copy js, wasm and the provenance record into the public folder
           mkdir -p dest-repo/public/
@@ -71,5 +112,20 @@ jobs:
           git add public/lkmc-wasm.js public/lkmc-wasm.wasm public/lkmc-wasm.build.json
 
           # Only commit if changes actually exist to avoid failing the workflow step
-          git diff-index --quiet HEAD || git commit -m "Automated WASM build update"
-          git push origin main
+          if git diff-index --quiet HEAD; then
+            echo "Website already serves this build; nothing to push."
+          else
+            git commit -m "Automated WASM build update" -m "Source: Rice-Material-Science-Lab/lithium-kmc@${GITHUB_SHA}"
+            if ! git push origin main; then
+              echo "::error title=Website push rejected::Push to lithium-website main was rejected. Check that UPDATE_WASM_PAT has Contents: write, and that branch protection / rulesets on main allow this token's owner to push."
+              exit 1
+            fi
+          fi
+
+      - name: Verify website now serves this build
+        if: github.ref == 'refs/heads/main'
+        run: |
+          set -euo pipefail
+          git -C dest-repo fetch --quiet origin main
+          git -C dest-repo checkout --quiet --detach origin/main
+          bash scripts/check-website-drift.sh dest-repo public

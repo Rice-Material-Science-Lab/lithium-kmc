@@ -1,0 +1,53 @@
+name: WASM drift check
+
+# Rebuilds lithium-kmc main with the pinned toolchain and fails if the website's
+# public/lkmc-wasm.{js,wasm} differ from it. Catches drift the publish workflow
+# can't see: a failed/skipped publish run, a manual edit on the website, a revert.
+#
+# Note: GitHub disables scheduled workflows after 60 days without repo activity;
+# re-enable it from the Actions tab if that happens.
+
+on:
+  schedule:
+    - cron: '17 9 * * *' # daily, 09:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  drift-check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout lithium-kmc main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Check build config (header == build script, exports == KEEPALIVE)
+        run: |
+          python3 -m unittest scripts/test_check_wasm_build_config.py
+          python3 scripts/check_wasm_build_config.py
+
+      - name: Setup Emscripten
+        uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: "3.1.74"
+
+      - name: Build main
+        run: bash scripts/build-wasm.sh
+
+      - name: Fetch what the website serves (read-only)
+        env:
+          DEST_PAT: ${{ secrets.UPDATE_WASM_PAT }}
+        run: |
+          set -euo pipefail
+          # Uses the same secret as the publisher, read-only. If this step fails
+          # while the website is public, the token itself is the problem.
+          if ! git clone --quiet --depth 1 "https://x-access-token:${DEST_PAT}@github.com/Rice-Material-Science-Lab/lithium-website.git" site; then
+            echo "::error title=Website clone failed::UPDATE_WASM_PAT could not read lithium-website (expired, revoked, or missing access). The publish workflow will fail the same way."
+            exit 1
+          fi
+
+      - name: Compare hashes
+        run: bash scripts/check-website-drift.sh site public
