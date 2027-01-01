@@ -1481,6 +1481,13 @@ class ElectrodepositionKMC:
         for key, value in kwargs.items():
             if key not in live_tunable:
                 continue
+            if key == "intercalation_capacity":
+                # Bookkeeping-only (stage 5): validate like __init__, never
+                # touch energies/rates, so it cannot perturb the trajectory.
+                if value is not None and int(value) < 0:
+                    raise ValueError("intercalation_capacity must be >= 0 or None.")
+                self.p.intercalation_capacity = None if value is None else int(value)
+                continue
             if key == "nu_p":
                 if value < 0:
                     raise ValueError("nu_p must be >= 0.")
@@ -2771,6 +2778,7 @@ def parse_scan_file(filepath: str) -> List[KMCParams]:
         "output_dir": str, "history_filename": str,
         "validation_enabled": bool, "validation_every": int,
         "gui_batch_steps": int, "stop_fill_fraction": float,
+        "intercalation_capacity": int,
     }
     swept: dict = {}
     with open(filepath) as f:
