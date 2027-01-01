@@ -82,11 +82,21 @@ jobs:
             public/lkmc-wasm.build.json
 
       - name: Push Build Artifacts to Destination Repo
+        id: publish
         if: github.ref == 'refs/heads/main'
         env:
           DEST_PAT: ${{ secrets.UPDATE_WASM_PAT }}
         run: |
           set -euo pipefail
+
+          # Never publish a build of a commit that is no longer the tip of main:
+          # an older, slower run must not overwrite a newer build on the website.
+          git fetch --quiet --depth 1 origin main
+          if [ "$(git rev-parse FETCH_HEAD)" != "${GITHUB_SHA}" ]; then
+            echo "::warning title=Stale build skipped::${GITHUB_SHA} is no longer the tip of main; a newer run will publish."
+            echo "skipped=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
 
           if [ -z "${DEST_PAT}" ]; then
             echo "::error title=UPDATE_WASM_PAT missing::The UPDATE_WASM_PAT secret is empty or not available to this run. A repo admin must re-add it under Settings > Secrets and variables > Actions."
@@ -123,7 +133,7 @@ jobs:
           fi
 
       - name: Verify website now serves this build
-        if: github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main' && steps.publish.outputs.skipped != 'true'
         run: |
           set -euo pipefail
           git -C dest-repo fetch --quiet origin main
